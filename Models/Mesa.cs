@@ -1,3 +1,5 @@
+using EasyMenu.Reservas.API.Utilities;
+
 namespace EasyMenu.Reservas.API.Models
 {
     public class Mesa
@@ -10,7 +12,7 @@ namespace EasyMenu.Reservas.API.Models
 
         public bool Activa { get; set; } = true;
 
-        public DateTime FechaCreacion { get; set; } = DateTime.Now;
+        public DateTime FechaCreacion { get; set; } = RelojElSalvador.Ahora;
 
         public ICollection<Reserva> Reservas { get; set; } = new List<Reserva>();
     }

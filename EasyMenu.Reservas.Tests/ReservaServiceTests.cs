@@ -259,6 +259,25 @@ public async Task FechaPasada_DebeRechazarReserva()
 }
 
 [Fact]
+public async Task HoraFuturaEnElSalvador_DebeAceptarReservaAunqueElServidorUseOtraZona()
+{
+    using var context = CrearContexto();
+    var mesa = await CrearMesaAsync(context);
+    var service = new ReservaService(context);
+    var zonaHoraria = TimeZoneInfo.FindSystemTimeZoneById("America/El_Salvador");
+    var horaLocalFutura = TimeZoneInfo
+        .ConvertTimeFromUtc(DateTime.UtcNow.AddHours(2), zonaHoraria);
+    var reserva = CrearReservaValida(mesa.Id);
+    reserva.FechaReserva = DateOnly.FromDateTime(horaLocalFutura);
+    reserva.HoraReserva = TimeOnly.FromDateTime(horaLocalFutura);
+
+    var creada = await service.CrearAsync(reserva);
+
+    Assert.Equal(reserva.FechaReserva, creada.FechaReserva);
+    Assert.Equal(reserva.HoraReserva, creada.HoraReserva);
+}
+
+[Fact]
 public async Task MesaInexistente_DebeRechazarReserva()
 {
     using var context = CrearContexto();
@@ -326,6 +345,46 @@ public async Task EstadoNoPermitido_DebeRechazarse()
 
     await Assert.ThrowsAsync<ArgumentException>(
         () => service.CambiarEstadoAsync(reserva.Id, "DESCONOCIDO"));
+}
+
+[Fact]
+public async Task ReservaAtendida_NoPuedeEditarDatosNiReabrirse()
+{
+    using var context = CrearContexto();
+    var mesa = await CrearMesaAsync(context);
+    var service = new ReservaService(context);
+    var atendida = await service.CrearAsync(CrearReservaValida(mesa.Id));
+    await service.CambiarEstadoAsync(atendida.Id, "ATENDIDA");
+
+    var cambios = CrearReservaValida(mesa.Id);
+    cambios.NombreCliente = "Cambio no permitido";
+
+    await Assert.ThrowsAsync<InvalidOperationException>(
+        () => service.ActualizarAsync(atendida.Id, cambios));
+    await Assert.ThrowsAsync<InvalidOperationException>(
+        () => service.CambiarEstadoAsync(atendida.Id, "PENDIENTE"));
+
+    var persistida = await service.ObtenerPorIdAsync(atendida.Id);
+    Assert.Equal("ATENDIDA", persistida!.Estado);
+    Assert.Equal("Cliente Prueba", persistida.NombreCliente);
+}
+
+[Fact]
+public async Task ReservaCanceladaPuedeReactivarseConValidacionDeDisponibilidad()
+{
+    using var context = CrearContexto();
+    var mesa = await CrearMesaAsync(context);
+    var service = new ReservaService(context);
+    var cancelada = await service.CrearAsync(CrearReservaValida(mesa.Id));
+    await service.CambiarEstadoAsync(cancelada.Id, "CANCELADA");
+    await service.CrearAsync(CrearReservaValida(mesa.Id));
+
+    await Assert.ThrowsAsync<InvalidOperationException>(
+        () => service.CambiarEstadoAsync(cancelada.Id, "CONFIRMADA"));
+
+    Assert.Equal(
+        "CANCELADA",
+        (await service.ObtenerPorIdAsync(cancelada.Id))!.Estado);
 }
     }
 }

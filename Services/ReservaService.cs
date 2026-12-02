@@ -1,5 +1,6 @@
 using EasyMenu.Reservas.API.Data;
 using EasyMenu.Reservas.API.Models;
+using EasyMenu.Reservas.API.Utilities;
 using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
@@ -61,7 +62,7 @@ namespace EasyMenu.Reservas.API.Services
                 await ValidarReservaAsync(nuevaReserva, null);
 
                 nuevaReserva.Estado = "PENDIENTE";
-                nuevaReserva.FechaCreacion = DateTime.Now;
+                nuevaReserva.FechaCreacion = RelojElSalvador.Ahora;
 
                 _context.Reservas.Add(nuevaReserva);
                 await _context.SaveChangesAsync();
@@ -90,6 +91,12 @@ namespace EasyMenu.Reservas.API.Services
 
                 if (reserva == null)
                     return null;
+
+                if (reserva.Estado == "ATENDIDA")
+                {
+                    throw new InvalidOperationException(
+                        "Una reserva atendida es finalizada y no puede modificarse.");
+                }
 
                 datosActualizados.Id = id;
                 await ValidarReservaAsync(datosActualizados, id);
@@ -134,6 +141,13 @@ namespace EasyMenu.Reservas.API.Services
                 {
                     throw new ArgumentException(
                         "Estado inválido. Use PENDIENTE, CONFIRMADA, ATENDIDA o CANCELADA.");
+                }
+
+                if (reserva.Estado == "ATENDIDA" &&
+                    nuevoEstado != "ATENDIDA")
+                {
+                    throw new InvalidOperationException(
+                        "Una reserva atendida es finalizada y no puede cambiar de estado.");
                 }
 
                 if (reserva.Estado == "CANCELADA" &&
@@ -189,7 +203,7 @@ namespace EasyMenu.Reservas.API.Services
             var fechaHora = reserva.FechaReserva
                 .ToDateTime(reserva.HoraReserva);
 
-            if (fechaHora <= DateTime.Now)
+            if (fechaHora <= RelojElSalvador.Ahora)
                 throw new ArgumentException(
                     "La fecha y hora de la reserva deben ser futuras.");
 

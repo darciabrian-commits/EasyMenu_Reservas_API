@@ -1,3 +1,5 @@
+using EasyMenu.Reservas.API.Utilities;
+
 namespace EasyMenu.Reservas.API.Models
 {
     public class Reserva
@@ -20,7 +22,7 @@ namespace EasyMenu.Reservas.API.Models
 
         public string? Observaciones { get; set; }
 
-        public DateTime FechaCreacion { get; set; } = DateTime.Now;
+        public DateTime FechaCreacion { get; set; } = RelojElSalvador.Ahora;
 
         public Mesa? Mesa { get; set; }
     }

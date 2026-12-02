@@ -120,6 +120,149 @@ public sealed class ReservationSqlServerTests
             (await service.ObtenerPorIdAsync(primera.Id))!.Estado);
     }
 
+    [Fact]
+    public async Task Migraciones_CreanEsquemaEIndiceFiltradoEsperados()
+    {
+        var databaseName = await _fixture.CreateDatabaseAsync();
+        await using var context = _fixture.CreateContext(databaseName);
+
+        var appliedMigrations = await context.Database.GetAppliedMigrationsAsync();
+        Assert.Equal(
+            [
+                "20261014045424_InitialCreate",
+                "20261118010000_ReservaDisponibilidadActiva"
+            ],
+            appliedMigrations);
+
+        await context.Database.OpenConnectionAsync();
+        await using var command = context.Database.GetDbConnection().CreateCommand();
+        command.CommandText =
+            """
+            SELECT COUNT(*)
+            FROM sys.indexes
+            WHERE object_id = OBJECT_ID(N'dbo.Reservas')
+              AND name = N'IX_Reservas_MesaId_FechaReserva_HoraReserva'
+              AND is_unique = 1
+              AND filter_definition IS NOT NULL;
+            """;
+
+        Assert.Equal(1, Convert.ToInt32(await command.ExecuteScalarAsync()));
+    }
+
+    [Fact]
+    public async Task DesactivarMesaConcurrenteConReservaNueva_NoDejaReservaIncompatible()
+    {
+        var databaseName = await _fixture.CreateDatabaseAsync();
+        var mesaId = await CrearMesaAsync(databaseName, 1);
+        var outcomes = await EjecutarConcurrentemente(async index =>
+        {
+            await using var context = _fixture.CreateContext(databaseName);
+            if (index == 0)
+            {
+                await new ReservaService(context).CrearAsync(CrearReserva(mesaId));
+                return;
+            }
+
+            await new MesaService(context).ActualizarAsync(mesaId, 1, 4, false);
+        });
+
+        Assert.Single(outcomes, succeeded => succeeded);
+        Assert.Single(outcomes, succeeded => !succeeded);
+
+        await using var verify = _fixture.CreateContext(databaseName);
+        var mesa = await verify.Mesas.SingleAsync(m => m.Id == mesaId);
+        var hasActiveFutureReservation = await verify.Reservas.AnyAsync(r =>
+            r.MesaId == mesaId && r.Estado != "CANCELADA");
+        Assert.False(!mesa.Activa && hasActiveFutureReservation);
+    }
+
+    [Fact]
+    public async Task ReducirCapacidadConcurrenteConReservaNueva_NoDejaReservaIncompatible()
+    {
+        var databaseName = await _fixture.CreateDatabaseAsync();
+        var mesaId = await CrearMesaAsync(databaseName, 1);
+        var outcomes = await EjecutarConcurrentemente(async index =>
+        {
+            await using var context = _fixture.CreateContext(databaseName);
+            if (index == 0)
+            {
+                var reserva = CrearReserva(mesaId);
+                reserva.CantidadPersonas = 4;
+                await new ReservaService(context).CrearAsync(reserva);
+                return;
+            }
+
+            await new MesaService(context).ActualizarAsync(mesaId, 1, 2, true);
+        });
+
+        Assert.Single(outcomes, succeeded => succeeded);
+        Assert.Single(outcomes, succeeded => !succeeded);
+
+        await using var verify = _fixture.CreateContext(databaseName);
+        var mesa = await verify.Mesas.SingleAsync(m => m.Id == mesaId);
+        var activeReservations = await verify.Reservas
+            .Where(r => r.MesaId == mesaId && r.Estado != "CANCELADA")
+            .ToListAsync();
+        Assert.All(activeReservations, r => Assert.True(r.CantidadPersonas <= mesa.Capacidad));
+    }
+
+    [Fact]
+    public async Task DesactivarMesaConcurrenteConActualizacionDeReserva_NoDejaReservaIncompatible()
+    {
+        var databaseName = await _fixture.CreateDatabaseAsync();
+        var (mesaDestino, mesaOrigen, _) = await CrearMesasAsync(databaseName);
+        var reservaId = await CrearReservaEnMesaAsync(databaseName, mesaOrigen);
+        var outcomes = await EjecutarConcurrentemente(async index =>
+        {
+            await using var context = _fixture.CreateContext(databaseName);
+            if (index == 0)
+            {
+                var datos = CrearReserva(mesaDestino);
+                await new ReservaService(context).ActualizarAsync(reservaId, datos);
+                return;
+            }
+
+            await new MesaService(context).ActualizarAsync(mesaDestino, 1, 4, false);
+        });
+
+        Assert.Single(outcomes, succeeded => succeeded);
+        Assert.Single(outcomes, succeeded => !succeeded);
+
+        await using var verify = _fixture.CreateContext(databaseName);
+        var mesa = await verify.Mesas.SingleAsync(m => m.Id == mesaDestino);
+        var reserva = await verify.Reservas.SingleAsync(r => r.Id == reservaId);
+        Assert.False(!mesa.Activa && reserva.MesaId == mesaDestino);
+    }
+
+    [Fact]
+    public async Task ReducirCapacidadConcurrenteConActualizacionDeReserva_NoDejaReservaIncompatible()
+    {
+        var databaseName = await _fixture.CreateDatabaseAsync();
+        var (mesaDestino, mesaOrigen, _) = await CrearMesasAsync(databaseName);
+        var reservaId = await CrearReservaEnMesaAsync(databaseName, mesaOrigen, 4);
+        var outcomes = await EjecutarConcurrentemente(async index =>
+        {
+            await using var context = _fixture.CreateContext(databaseName);
+            if (index == 0)
+            {
+                var datos = CrearReserva(mesaDestino);
+                datos.CantidadPersonas = 4;
+                await new ReservaService(context).ActualizarAsync(reservaId, datos);
+                return;
+            }
+
+            await new MesaService(context).ActualizarAsync(mesaDestino, 1, 2, true);
+        });
+
+        Assert.Single(outcomes, succeeded => succeeded);
+        Assert.Single(outcomes, succeeded => !succeeded);
+
+        await using var verify = _fixture.CreateContext(databaseName);
+        var mesa = await verify.Mesas.SingleAsync(m => m.Id == mesaDestino);
+        var reserva = await verify.Reservas.SingleAsync(r => r.Id == reservaId);
+        Assert.False(reserva.MesaId == mesaDestino && reserva.CantidadPersonas > mesa.Capacidad);
+    }
+
     private async Task<int> CrearMesaAsync(string databaseName, int numero)
     {
         await using var context = _fixture.CreateContext(databaseName);
@@ -150,12 +293,25 @@ public sealed class ReservationSqlServerTests
         return (mesas[0].Id, mesas[1].Id, mesas[2].Id);
     }
 
+    private async Task<int> CrearReservaEnMesaAsync(
+        string databaseName,
+        int mesaId,
+        int cantidadPersonas = 2)
+    {
+        await using var context = _fixture.CreateContext(databaseName);
+        var reserva = CrearReserva(mesaId);
+        reserva.CantidadPersonas = cantidadPersonas;
+        return (await new ReservaService(context).CrearAsync(reserva)).Id;
+    }
+
     private static Reserva CrearReserva(int mesaId)
     {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById("America/El_Salvador");
+        var localNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zone);
         return new Reserva
         {
             NombreCliente = "Cliente de integración",
-            FechaReserva = DateOnly.FromDateTime(DateTime.Now.AddDays(5)),
+            FechaReserva = DateOnly.FromDateTime(localNow.AddDays(5)),
             HoraReserva = new TimeOnly(18, 0),
             CantidadPersonas = 2,
             MesaId = mesaId

@@ -1,6 +1,14 @@
 @EasyMenu.Reservas.API_HostAddress = http://localhost:5267
+@ServiceApiKey = REPLACE_WITH_LOCAL_SERVICE_KEY
 
-GET {{EasyMenu.Reservas.API_HostAddress}}/weatherforecast/
+GET {{EasyMenu.Reservas.API_HostAddress}}/api/Mesas
 Accept: application/json
+X-Reservas-Service-Key: {{ServiceApiKey}}
+
+###
+
+GET {{EasyMenu.Reservas.API_HostAddress}}/api/Reservas
+Accept: application/json
+X-Reservas-Service-Key: {{ServiceApiKey}}
 
 ###

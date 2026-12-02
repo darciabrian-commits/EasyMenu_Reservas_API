@@ -1,4 +1,5 @@
 using EasyMenu.Reservas.API.Data;
+using EasyMenu.Reservas.API.Models;
 using EasyMenu.Reservas.API.Services;
 using Microsoft.EntityFrameworkCore;
 
@@ -27,6 +28,20 @@ namespace EasyMenu.Reservas.Tests
             Assert.Equal(4, mesa.Capacidad);
             Assert.True(mesa.Activa);
             Assert.Equal(1, await context.Mesas.CountAsync());
+        }
+
+        [Fact]
+        public async Task CrearMesa_FechaCreacionUsaHoraDeElSalvador()
+        {
+            using var context = CrearContexto();
+            var service = new MesaService(context);
+            var zonaHoraria = TimeZoneInfo.FindSystemTimeZoneById("America/El_Salvador");
+
+            var antes = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zonaHoraria);
+            var mesa = await service.CrearAsync(1, 4);
+            var despues = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zonaHoraria);
+
+            Assert.InRange(mesa.FechaCreacion, antes, despues);
         }
 
         [Fact]
@@ -160,6 +175,98 @@ namespace EasyMenu.Reservas.Tests
 
             await Assert.ThrowsAsync<InvalidOperationException>(
                 () => service.ActualizarAsync(mesa1.Id, 2, 4, true));
+        }
+
+        [Fact]
+        public async Task DesactivarMesaConReservaFuturaActiva_DebeRechazarse()
+        {
+            using var context = CrearContexto();
+            var mesa = await CrearMesaAsync(context, 4);
+            AgregarReservaFutura(context, mesa.Id, "CONFIRMADA", 2);
+            await context.SaveChangesAsync();
+
+            var service = new MesaService(context);
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.ActualizarAsync(mesa.Id, mesa.Numero, mesa.Capacidad, false));
+
+            Assert.Contains("desactivar", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.True((await context.Mesas.FindAsync(mesa.Id))!.Activa);
+        }
+
+        [Fact]
+        public async Task ReducirCapacidadPorDebajoDeReservaFuturaActiva_DebeRechazarse()
+        {
+            using var context = CrearContexto();
+            var mesa = await CrearMesaAsync(context, 6);
+            AgregarReservaFutura(context, mesa.Id, "PENDIENTE", 5);
+            await context.SaveChangesAsync();
+
+            var service = new MesaService(context);
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.ActualizarAsync(mesa.Id, mesa.Numero, 4, true));
+
+            Assert.Contains("capacidad", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(6, (await context.Mesas.FindAsync(mesa.Id))!.Capacidad);
+        }
+
+        [Fact]
+        public async Task ReservasCanceladasOPasadas_NoImpidenDesactivarNiReducirCapacidad()
+        {
+            using var context = CrearContexto();
+            var mesa = await CrearMesaAsync(context, 6);
+            AgregarReservaFutura(context, mesa.Id, "CANCELADA", 6);
+            var pasada = AgregarReservaFutura(context, mesa.Id, "CONFIRMADA", 6);
+            var zonaHoraria = TimeZoneInfo.FindSystemTimeZoneById("America/El_Salvador");
+            pasada.FechaReserva = DateOnly.FromDateTime(
+                TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zonaHoraria).AddDays(-1));
+            await context.SaveChangesAsync();
+
+            var service = new MesaService(context);
+
+            var actualizada = await service.ActualizarAsync(mesa.Id, 1, 2, false);
+
+            Assert.NotNull(actualizada);
+            Assert.False(actualizada.Activa);
+            Assert.Equal(2, actualizada.Capacidad);
+            Assert.Equal(2, await context.Reservas.CountAsync());
+        }
+
+        private static async Task<Mesa> CrearMesaAsync(
+            EasyMenuReservasDbContext context,
+            int capacidad)
+        {
+            var mesa = new Mesa
+            {
+                Numero = 1,
+                Capacidad = capacidad,
+                Activa = true
+            };
+            context.Mesas.Add(mesa);
+            await context.SaveChangesAsync();
+            return mesa;
+        }
+
+        private static Reserva AgregarReservaFutura(
+            EasyMenuReservasDbContext context,
+            int mesaId,
+            string estado,
+            int cantidadPersonas)
+        {
+            var zonaHoraria = TimeZoneInfo.FindSystemTimeZoneById("America/El_Salvador");
+            var ahora = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zonaHoraria);
+            var reserva = new Reserva
+            {
+                NombreCliente = "Cliente de prueba",
+                MesaId = mesaId,
+                FechaReserva = DateOnly.FromDateTime(ahora.AddDays(2)),
+                HoraReserva = new TimeOnly(18, 0),
+                CantidadPersonas = cantidadPersonas,
+                Estado = estado
+            };
+            context.Reservas.Add(reserva);
+            return reserva;
         }
     }
 }
