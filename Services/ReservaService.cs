@@ -5,6 +5,7 @@ using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace EasyMenu.Reservas.API.Services
 {
@@ -19,10 +20,20 @@ namespace EasyMenu.Reservas.API.Services
         };
 
         private readonly EasyMenuReservasDbContext _context;
+        private readonly DisponibilidadService _disponibilidad;
+        private readonly ConfiguracionRestauranteService _configuracion;
+        private readonly ILogger<ReservaService> _logger;
 
-        public ReservaService(EasyMenuReservasDbContext context)
+        public ReservaService(
+            EasyMenuReservasDbContext context,
+            DisponibilidadService? disponibilidad = null,
+            ConfiguracionRestauranteService? configuracion = null,
+            ILogger<ReservaService>? logger = null)
         {
             _context = context;
+            _disponibilidad = disponibilidad ?? new DisponibilidadService(context);
+            _configuracion = configuracion ?? new ConfiguracionRestauranteService(context);
+            _logger = logger ?? NullLogger<ReservaService>.Instance;
         }
 
         public async Task<List<Reserva>> ObtenerTodasAsync()
@@ -59,6 +70,8 @@ namespace EasyMenu.Reservas.API.Services
 
             try
             {
+                var configuracion = await _configuracion.ObtenerEntidadAsync();
+                nuevaReserva.DuracionMinutos = configuracion.DuracionReservaMinutos;
                 await ValidarReservaAsync(nuevaReserva, null);
 
                 nuevaReserva.Estado = "PENDIENTE";
@@ -74,6 +87,7 @@ namespace EasyMenu.Reservas.API.Services
             }
             catch (Exception ex) when (EsConflictoConcurrente(ex))
             {
+                await FinalizarTransaccionFallidaAsync(transaction, ex);
                 throw CrearErrorConflicto(ex);
             }
         }
@@ -99,6 +113,7 @@ namespace EasyMenu.Reservas.API.Services
                 }
 
                 datosActualizados.Id = id;
+                datosActualizados.DuracionMinutos = reserva.DuracionMinutos;
                 await ValidarReservaAsync(datosActualizados, id);
 
                 reserva.NombreCliente = datosActualizados.NombreCliente;
@@ -106,6 +121,7 @@ namespace EasyMenu.Reservas.API.Services
                 reserva.FechaReserva = datosActualizados.FechaReserva;
                 reserva.HoraReserva = datosActualizados.HoraReserva;
                 reserva.CantidadPersonas = datosActualizados.CantidadPersonas;
+                reserva.DuracionMinutos = datosActualizados.DuracionMinutos;
                 reserva.MesaId = datosActualizados.MesaId;
                 reserva.Observaciones = datosActualizados.Observaciones;
 
@@ -117,6 +133,7 @@ namespace EasyMenu.Reservas.API.Services
             }
             catch (Exception ex) when (EsConflictoConcurrente(ex))
             {
+                await FinalizarTransaccionFallidaAsync(transaction, ex);
                 throw CrearErrorConflicto(ex);
             }
         }
@@ -172,6 +189,7 @@ namespace EasyMenu.Reservas.API.Services
             }
             catch (Exception ex) when (EsConflictoConcurrente(ex))
             {
+                await FinalizarTransaccionFallidaAsync(transaction, ex);
                 throw CrearErrorConflicto(ex);
             }
         }
@@ -200,6 +218,10 @@ namespace EasyMenu.Reservas.API.Services
                 throw new ArgumentException(
                     "La cantidad de personas debe ser mayor que 0.");
 
+            if (reserva.DuracionMinutos is < 1 or > 1440)
+                throw new ArgumentException(
+                    "La duración de la reserva debe estar entre 1 y 1440 minutos.");
+
             var fechaHora = reserva.FechaReserva
                 .ToDateTime(reserva.HoraReserva);
 
@@ -224,19 +246,17 @@ namespace EasyMenu.Reservas.API.Services
                     $"La mesa solo tiene capacidad para {mesa.Capacidad} personas.");
             }
 
-            bool conflicto = await _context.Reservas.AnyAsync(r =>
-                r.MesaId == reserva.MesaId &&
-                r.FechaReserva == reserva.FechaReserva &&
-                r.HoraReserva == reserva.HoraReserva &&
-                r.Estado != "CANCELADA" &&
-                (!reservaIdExcluir.HasValue ||
-                 r.Id != reservaIdExcluir.Value));
+            await _configuracion.ValidarHorarioAsync(
+                reserva.FechaReserva,
+                reserva.HoraReserva,
+                reserva.DuracionMinutos);
 
-            if (conflicto)
-            {
-                throw new InvalidOperationException(
-                    "La mesa ya tiene una reserva en esa fecha y hora.");
-            }
+            await _disponibilidad.ValidarDisponibleAsync(
+                reserva.MesaId,
+                reserva.FechaReserva,
+                reserva.HoraReserva,
+                reserva.DuracionMinutos,
+                reservaIdExcluir);
         }
 
         private async Task<IDbContextTransaction?> IniciarTransaccionSerializableAsync()
@@ -270,6 +290,26 @@ namespace EasyMenu.Reservas.API.Services
             }
 
             return null;
+        }
+
+        private async Task FinalizarTransaccionFallidaAsync(
+            IDbContextTransaction? transaction,
+            Exception originalException)
+        {
+            if (transaction is null)
+                return;
+
+            try
+            {
+                await transaction.RollbackAsync();
+            }
+            catch (Exception rollbackException)
+            {
+                _logger.LogWarning(
+                    rollbackException,
+                    "Falló el rollback posterior al error SQL {SqlNumber}; se preservará el error original.",
+                    ObtenerSqlException(originalException)?.Number);
+            }
         }
     }
 }

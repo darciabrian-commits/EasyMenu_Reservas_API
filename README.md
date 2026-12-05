@@ -31,14 +31,27 @@ La aplicación requiere:
 |---|---:|---|
 | `ConnectionStrings__DefaultConnection` | Sí | Cadena de SQL Server para la base exclusiva de Reservas. |
 | `Authentication__ServiceApiKey` | Sí en despliegue | Clave aleatoria de servicio, de al menos 32 bytes UTF-8. Se envía en `X-Reservas-Service-Key`. |
-| `ReverseProxy__KnownProxies__0` | Si se usa proxy | IP del proxy inverso que conecta directamente a la API; admite índices adicionales para proxies directos autorizados. |
+| `Authentication__ConfigurationApiKey` | Para gestionar configuración | Credencial distinta, aleatoria y de al menos 32 bytes UTF-8; se envía en `X-Reservas-Configuration-Key` y solo concede `reservas.config`. |
+| `ReverseProxy__KnownProxies__0` | Si se usa un proxy no local | IP del peer proxy que conecta directamente a la API; admite índices adicionales solo para peers realmente autorizados. Loopback IPv4/IPv6 está permitido para IIS local. |
+| `PublicReservations__ReadPermitsPerMinute` | No | Límite por IP de lecturas públicas; predeterminado 30 por minuto y proceso. |
+| `PublicReservations__WritePermitsPerMinute` | No | Límite por IP de escrituras públicas; predeterminado 5 por minuto y proceso. |
+| `ReservationSecurity__AllowPublicReservationsInProduction` | No | Interruptor técnico, `false` por defecto. Aunque el administrador habilite reservas en SQL, en producción no se aceptarán hasta que esta opción se habilite explícitamente en el entorno. |
 | `ASPNETCORE_ENVIRONMENT` | No | Ambiente ASP.NET Core. El OpenAPI solo se publica en `Development`. |
 | `ASPNETCORE_URLS` | No | Direcciones de escucha; la imagen Docker escucha en HTTP `:8080`. |
 
 No hay valores de conexión ni secretos en los archivos `appsettings*.json`. Guarde
-los secretos en el gestor de secretos del entorno y no en Git ni en el cliente
+las dos credenciales en el gestor de secretos del entorno y no en Git ni en el cliente
 JavaScript/móvil. Utilice `Encrypt=True;TrustServerCertificate=False` en la conexión
 de producción, con certificado SQL Server confiable.
+
+La configuración comercial vive en SQL Server y se edita con
+`GET/PUT /api/configuracion-restaurante`; no se lee desde `appsettings`. La migración
+siembra atención diaria de 10:00 a 21:00, reservas de 90 minutos (último inicio
+calculado: 19:30), sesión de consumo máxima inicial de 120 minutos, vigencia de
+código temporal de 5 minutos, tolerancia de llegada de 15 minutos y zona
+`America/El_Salvador`. La clave de configuración es independiente de la clave de
+servicio administrativo; no se aceptan roles enviados por clientes. La hora de la
+reserva existente permanece como snapshot al cambiar la duración global.
 
 Para desarrollo local, puede establecer las dos variables obligatorias en el entorno
 del proceso. No se debe reutilizar la base de EasyMenu_API. Los perfiles de
@@ -55,25 +68,29 @@ del proceso. No se debe reutilizar la base de EasyMenu_API. Los perfiles de
 2. Configure `ConnectionStrings__DefaultConnection` en el gestor de secretos o el
    entorno seguro. Forma de ejemplo, no credencial para copiar:
    `Server=<sql-server>;Database=EasyMenuReservas;...;Encrypt=True;TrustServerCertificate=False`.
-3. Para aplicar las dos migraciones existentes a una base nueva o actualice el
-   esquema con una identidad SQL autorizada:
+3. Antes de aplicar `20261205003135_ReservaDuracionEIdempotencia`, ejecute
+   `Migrations/Scripts/20261205003135_preflight_solapamientos_historicos.sql` en
+   una copia aislada de la base y revise todos los pares reportados. La migración
+   se detiene si encuentra reservas activas que se solapan al asignar 90 minutos.
+   No cancele, elimine ni edite esos registros automáticamente; requieren una
+   resolución explícita y preservación de datos.
 
    ```sh
    dotnet ef migrations list --project EasyMenu.Reservas.API.csproj
-   dotnet ef database update --project EasyMenu.Reservas.API.csproj
    ```
 
-4. Antes de una actualización, genere y revise el script SQL idempotente:
+4. Los scripts idempotentes versionados están en
+   `Migrations/Scripts/20261205003135_idempotent.sql` y
+   `Migrations/Scripts/20261205041331_configuracion_restaurante_idempotent.sql`.
+   El segundo incluye la cadena completa de migraciones hasta la nueva configuración.
+   Revíselo y aplíquelo solo
+   después de validar la copia aislada, contar con respaldo y obtener aprobación
+   operativa. No ejecute `dotnet ef database update` contra Somee ni use aquí una
+   conexión de producción.
 
    ```sh
-   dotnet ef migrations script --idempotent \
-     --project EasyMenu.Reservas.API.csproj \
-     --output reservas-idempotente.sql
+   dotnet ef migrations script --idempotent --project EasyMenu.Reservas.API.csproj
    ```
-
-   Aplique el artefacto con un cliente SQL aprobado, por ejemplo `sqlcmd -S
-   <sql-server> -d EasyMenuReservas -E -b -i reservas-idempotente.sql`. No incluya
-   usuarios/contraseñas en comandos, repositorio o historial del shell.
 
 5. Verifique la versión y los objetos del esquema:
 
@@ -88,9 +105,10 @@ del proceso. No se debe reutilizar la base de EasyMenu_API. Los perfiles de
      AND [name] = N'IX_Reservas_MesaId_FechaReserva_HoraReserva';
    ```
 
-   Deben aparecer las migraciones `20261014045424_InitialCreate` y
-   `20261118010000_ReservaDisponibilidadActiva`, además del índice único filtrado.
-   La aplicación no ejecuta migraciones al arrancar.
+   Deben aparecer las cuatro migraciones versionadas, incluida
+   `20261205041331_ConfiguracionRestaurante`, además de los índices filtrados y la
+   fila inicial en `ConfiguracionRestaurante`. La aplicación no ejecuta migraciones
+   al arrancar.
 
 Migraciones incluidas:
 
@@ -99,6 +117,13 @@ Migraciones incluidas:
 - `20261118010000_ReservaDisponibilidadActiva`: `Estado` limitado a 20 caracteres e
   índice único filtrado para impedir dos reservas no canceladas con la misma
   mesa/fecha/hora.
+- `20261205003135_ReservaDuracionEIdempotencia`: backfill explícito de
+  `DuracionMinutos=90`, hash privado de consulta e idempotencia persistente. Se
+  niega a continuar cuando detecta solapamientos históricos no cancelados; use el
+  informe preflight incluido antes de decidir cómo resolverlos.
+- `20261205041331_ConfiguracionRestaurante`: agrega configuración comercial persistente
+  con concurrencia optimista `rowversion` y los valores iniciales aprobados. No
+  cambia las duraciones de reservas ya existentes.
 
 La segunda migración cancela la actualización si encuentra estados demasiado largos
 o reservas activas duplicadas; revise y resuelva esos datos preservándolos antes de
@@ -130,12 +155,13 @@ WITH MOVE N'<logical-data-name>' TO N'<new-data-file>',
 ```
 
 La reversión requiere generar/revisar el script hacia la migración anterior, respaldo
-y ventana de mantenimiento:
+y ventana de mantenimiento. Revertir la nueva migración elimina códigos privados y
+registros idempotentes, y por ello requiere una decisión explícita de retención:
 
 ```sh
 dotnet ef migrations script \
-  20261118010000_ReservaDisponibilidadActiva \
-  20261014045424_InitialCreate \
+  20261205041331_ConfiguracionRestaurante \
+  20261205003135_ReservaDuracionEIdempotencia \
   --project EasyMenu.Reservas.API.csproj \
   --output rollback-reservas.sql
 ```
@@ -185,8 +211,9 @@ proxy a una red privada; publique únicamente el proxy en HTTPS y limite el acce
 
 En Compose/Kubernetes, el servicio API debe estar en la red privada de upstream y
 sin `ports`/publicación de host; solo el gateway debe exponer 80/443. Configure
-`ReverseProxy__KnownProxies__0` con la IP del peer proxy directo. La aplicación
-procesa cabeceras reenviadas únicamente desde IPs permitidas, con un salto. Consulte
+`ReverseProxy__KnownProxies__0` con la IP del peer proxy directo si no es loopback.
+La aplicación procesa cabeceras reenviadas únicamente desde esas IPs y loopback,
+con un salto; una lista vacía nunca habilita confianza universal. Consulte
 el ejemplo Nginx de este documento. El proxy debe presentar un certificado público
 válido, redirigir HTTP público a HTTPS y sobrescribir `X-Forwarded-Proto`; no use
 certificados autofirmados ni desactive validación TLS. Si el tramo proxy/API cruza
@@ -243,9 +270,10 @@ validación TLS.
 
 ## API y contratos
 
-Todas las rutas MVC requieren `X-Reservas-Service-Key` válido. La clave otorga el
-permiso `reservas.admin`; actualmente no existen rutas públicas ni autorización por
-cliente. JSON usa camelCase en las solicitudes/respuestas. Los errores de validación
+Las rutas administrativas requieren `X-Reservas-Service-Key` válido. Solo las
+cuatro operaciones públicas descritas más adelante permiten acceso anónimo; la
+configuración pública viene deshabilitada hasta completar los horarios. La clave
+administrativa otorga el permiso `reservas.admin`. JSON usa camelCase en las solicitudes/respuestas. Los errores de validación
 del modelo usan el 400 estándar de ASP.NET Core; los errores de negocio devuelven
 `{"mensaje":"..."}`.
 
@@ -271,26 +299,65 @@ No existe una operación DELETE ni una ruta separada de disponibilidad.
 | `PUT /api/Reservas/{id}` | Mismos campos que crear | `200`, objeto reserva | `400`, `404`, `409` por mesa/capacidad/disponibilidad o reserva atendida finalizada, `401` |
 | `PATCH /api/Reservas/{id}/estado` | `{estado}` | `200`, objeto reserva | `400` estado inválido; `404`; `409` si reactivar compite por disponibilidad, si CANCELADA→ATENDIDA o se intenta cambiar ATENDIDA, `401` |
 
-El objeto de reserva contiene `{id, nombreCliente, telefono, fechaReserva,
-horaReserva, cantidadPersonas, mesaId, numeroMesa, estado, observaciones,
+El objeto administrativo de reserva contiene `{id, nombreCliente, telefono, fechaReserva,
+horaReserva, cantidadPersonas, duracionMinutos, mesaId, numeroMesa, estado, observaciones,
 fechaCreacion}`. `fechaReserva` es fecha local de calendario y `horaReserva` es hora
 local; las validaciones temporales usan `America/El_Salvador`. No se transporta un
 offset UTC en estos dos campos.
 
+### Reservas públicas para clientes
+
+Las rutas siguientes no requieren la clave administrativa y están limitadas por IP.
+La tasa predeterminada es 30 lecturas/minuto y 5 escrituras/minuto por proceso. La
+Los horarios y la habilitación comercial se leen desde la fila persistente
+`ConfiguracionRestaurante` en SQL Server. La migración inicial configura todos los
+días de 10:00 a 21:00; el interruptor comercial de reservas públicas parte apagado.
+Aunque se active desde el endpoint administrativo, producción exige además
+`ReservationSecurity:AllowPublicReservationsInProduction=true` en el entorno. Las
+reglas de horario y duración también se aplican a nuevas reservas administrativas.
+
+| Método y ruta | Solicitud | Respuesta |
+|---|---|---|
+| `GET /api/public/reservas/disponibilidad?fecha=yyyy-MM-dd&hora=HH:mm&cantidadPersonas=n` | Parámetros de consulta | `200 {disponible, duracionMinutos}`; no revela mesa ni datos personales. |
+| `POST /api/public/reservas` | JSON `{nombreCliente, telefono?, fechaReserva, horaReserva, cantidadPersonas, observaciones?}` y encabezado `Idempotency-Key` con UUID v4 | `201` en creación; `200` al recuperar un resultado previo idéntico. `{fechaReserva, horaReserva, duracionMinutos, cantidadPersonas, estado}`. |
+| `GET /api/public/reservas/consulta` | Encabezado `X-Reserva-Codigo` con el mismo UUID v4; nunca en URL | `200` con estado/horario, `404` genérico si no existe; `Cache-Control: no-store`. |
+| `POST /api/public/reservas/cancelar` | Encabezado `X-Reserva-Codigo`; cuerpo vacío | `200` incluso si ya estaba cancelada; `404` genérico si no existe; `409` si atendida o inició. |
+
+El servidor normaliza el contenido antes de comparar reintentos. Reutilizar una clave
+con contenido distinto devuelve `409`. Se persiste únicamente SHA-256 de la clave,
+tanto en la reserva como en el registro idempotente; el cliente debe generar UUID v4
+con un generador criptográficamente seguro y conservarlo para consulta/cancelación.
+El cuerpo público no incluye identificadores internos, mesa, nombre, teléfono,
+observaciones ni información administrativa. Las nuevas reservas siempre quedan
+`PENDIENTE`, duran 90 minutos y asignan la mesa activa de menor capacidad suficiente
+(desempate por número e ID). El cliente no puede enviar mesa, estado o duración.
+
+La atención semanal y las excepciones por fecha se actualizan por
+`PUT /api/configuracion-restaurante`, no mediante variables del horario en
+`appsettings`. Los días especiales reemplazan el horario semanal de esa fecha; una
+lista vacía indica día cerrado. El endpoint calcula la última hora de inicio como
+cierre menos duración y rechaza cambios que dejen fuera de horario reservas futuras.
+Los cambios requieren la versión `rowversion` más reciente.
+
 ## Reglas de negocio existentes
 
-- El número de mesa y la capacidad deben ser mayores que cero; el número es único.
+- El número de mesa y la capacidad deben ser mayores que cero; el número es único,
+  también ante creaciones concurrentes.
 - Solo se aceptan nuevas reservas para mesas existentes y activas; las personas no
   pueden exceder la capacidad.
 - Nombre obligatorio (máximo 120), teléfono (máximo 30), observaciones (máximo 300)
   y cantidad de personas positiva.
 - Fecha/hora deben ser futuras según `America/El_Salvador`.
-- No se permiten reservas no canceladas en la misma mesa, fecha y hora. La regla es
-  igualdad exacta del horario; no hay una duración configurada ni comprobación de
-  solapamientos entre horas diferentes.
-- No se permite desactivar una mesa con reservas futuras no canceladas ni reducir su
-  capacidad por debajo de las personas de cualquiera de esas reservas. Se preservan
-  los datos históricos y las reservas canceladas o pasadas no bloquean esos cambios.
+- Las reservas nuevas usan la duración persistida (90 minutos inicialmente) y
+  almacenan `DuracionMinutos` como snapshot; cambiar la configuración no reescribe
+  reservas existentes. Los
+  intervalos usan `[inicio, fin)`: se bloquean solapamientos parciales/completos,
+  se permiten turnos consecutivos exactos y se evalúan cruces de fecha/medianoche.
+  Las canceladas no bloquean; `PENDIENTE`, `CONFIRMADA` y `ATENDIDA` sí bloquean su
+  intervalo.
+- No se permite desactivar una mesa con reservas futuras o en curso no canceladas ni
+  reducir su capacidad por debajo de las personas de dichas reservas. Se preservan
+  los datos históricos y las reservas canceladas o ya terminadas no bloquean esos cambios.
   La validación usa la hora de `America/El_Salvador`; actualizaciones de mesa y
   operaciones de reserva usan transacciones serializables para coordinar carreras
   concurrentes en SQL Server.
@@ -299,9 +366,9 @@ offset UTC en estos dos campos.
   `ATENDIDA` es final e inmutable; una cancelada no puede pasar a `ATENDIDA`. Las
   reactivaciones desde cancelada a `PENDIENTE`/`CONFIRMADA` revalidan disponibilidad.
 - La base aplica FK restrictiva de reserva a mesa, unicidad de número de mesa e
-  índice único filtrado de disponibilidad. Las transacciones serializables y el
-  índice SQL cubren solicitudes simultáneas; la garantía de concurrencia se prueba
-  contra SQL Server.
+  índice único filtrado para horarios de inicio idénticos. Las transacciones
+  serializables protegen intervalos superpuestos aunque sus horas iniciales sean
+  distintas. Las garantías SQL Server se prueban con Testcontainers.
 - Las fechas de creación son `DateTime` sin offset y se almacenan en `datetime2`;
   la aplicación las escribe en hora de El Salvador.
 
@@ -309,27 +376,6 @@ No hay endpoint para borrar mesas. Falta aprobación funcional de la matriz comp
 de transición entre estados, cuándo se permite marcar una reserva `ATENDIDA`, y si
 se pueden editar datos de una reserva cancelada antes de reactivarla. La matriz
 detallada y contratos para Web están en [docs/contrato-web.md](./docs/contrato-web.md).
-
-### Duración propuesta y solapamientos (pendiente de decisión)
-
-No hay duración de servicio en contratos, documentación, DTO o esquema; no se asigna
-una duración fija. Para decidir una protección real, el equipo debe aprobar duración
-configurable, eventual tiempo de preparación/limpieza, atención que cruza medianoche
-y compatibilidad de las reservas existentes. Propuesta técnica: guardar en cada
-reserva la duración aprobada como snapshot para que cambiar la configuración de
-nuevas reservas no modifique silenciosamente las existentes; backfill de registros
-antiguos solo con un valor aprobado. Con intervalos semiabiertos `[inicio, fin)`, hay
-solapamiento si `existente.Inicio < nuevo.Fin && existente.Fin > nuevo.Inicio`;
-intervalos contiguos no se solapan.
-
-La implementación necesitaría migración SQL Server para la duración/fin y su backfill,
-índice por mesa e inicio, validación de intervalos al crear/editar/reactivar y
-serialización por fila de mesa (o mecanismo equivalente de bloqueo SQL) para evitar
-carreras entre distintos inicios. Pruebas necesarias: límites contiguos, mismo inicio,
-solapamiento parcial/completo, cambio de fecha, exclusión de canceladas, actualización
-de la propia reserva, migración de datos antiguos y carreras concurrentes con SQL
-Server Testcontainers. No crear migración hasta que el equipo apruebe los parámetros
-y la política de datos históricos.
 
 ## Autenticación, privacidad e integración
 
@@ -341,9 +387,10 @@ EasyMenu_API. Compartir una clave JWT no establece por sí solo un contrato de
 identidad. Se necesita acordar issuer/audience/claims, roles/alcances, propiedad de
 reservas y límites de acceso antes de implementar autorización por usuario.
 
-Las lecturas de reservas devuelven nombre, teléfono y observaciones a cualquier
-consumidor con la clave administrativa. EasyMenu Web debe autenticar y autorizar al
-usuario antes de invocar esta API desde su backend y no exponer la clave al navegador.
+Las lecturas administrativas de reservas devuelven nombre, teléfono y observaciones
+a cualquier consumidor con la clave administrativa. Las rutas públicas no revelan
+esos datos. EasyMenu Web debe autenticar y autorizar al usuario antes de invocar esta
+API desde su backend y no exponer la clave al navegador.
 No se verificó la integración con EasyMenu_Web ni EasyMenu_Mobile porque esos
 repositorios no están disponibles en este workspace.
 
@@ -352,12 +399,29 @@ orígenes del navegador sin decidir primero el modelo de identidad; CORS no sust
 autenticación ni autorización. OpenAPI se mapea únicamente cuando el ambiente es
 `Development`; no hay Swagger UI configurado.
 
-Operaciones que Web y Mobile podrían consumir, según el alcance actual: Web
-administrativa puede listar/crear/actualizar mesas y listar/consultar/crear/editar/
-cancelar o cambiar estado de reservas. Mobile podría necesitar crear o consultar
-reservas propias, pero el API no ofrece acceso público, consulta por cliente,
-disponibilidad libre ni autenticación de clientes; su contrato y autorización son
-pendientes, no una integración comprobada.
+Web administrativa puede listar/crear/actualizar mesas y listar/consultar/crear/
+editar/cancelar o cambiar estado de reservas. Los endpoints públicos permiten a
+clientes comprobar disponibilidad, reservar, consultar y cancelar con un código
+privado. Esto no comprueba integración con Web/Mobile ni concede acceso a rutas
+administrativas desde esos clientes.
+
+### Somee e IIS
+
+No se modificó ni se probó la base de producción de Somee, ni se hizo un despliegue.
+Para IIS local se conserva confianza solo en loopback IPv4/IPv6. Antes de habilitar
+tráfico público en Somee, confirme con su soporte la IP exacta que Kestrel ve como
+`RemoteIpAddress` para la conexión IIS/proxy y configúrela como
+`ReverseProxy__KnownProxies__0` en el entorno de la aplicación (índices adicionales
+solo para peers directos fijos y conocidos). No use `0.0.0.0`, rangos amplios ni
+confíe en una IP copiada de `X-Forwarded-For`. Si Somee no documenta un peer estable,
+deje el reenvío de cabeceras sin configurar: peers remotos desconocidos no pueden
+cambiar esquema ni IP cliente, y el limitador usará la IP que Kestrel observe
+(posiblemente compartida). Verifique que IIS/proxy sobrescriba `X-Forwarded-For` y
+`X-Forwarded-Proto`, y valide el resultado sin exponer logs públicamente. El límite
+es local al proceso y no se comparte entre instancias/worker processes. La
+idempotencia y las reservas se persisten en SQL Server. Valide los límites de
+bloqueos/conexiones y el comportamiento de SQL Server de su plan Somee antes de
+desplegar; solo Testcontainers SQL Server 2022 está cubierto por estas pruebas.
 
 ## Verificación posterior al despliegue
 
@@ -365,8 +429,10 @@ pendientes, no una integración comprobada.
    aplicadas.
 2. Confirme que solo el proxy/gateway recibe tráfico público, que el puerto interno
    8080 está restringido al proxy y que HTTPS público presenta un certificado válido.
-3. Configure `ReverseProxy__KnownProxies__0` con la IP directa del proxy; confirme
-   que el proxy sustituye `X-Forwarded-Proto` y redirige todo HTTP público a HTTPS.
+3. Configure `ReverseProxy__KnownProxies__0` con la IP directa del proxy observada
+   por Kestrel (loopback queda permitido para IIS local); confirme que el proxy
+   sustituye `X-Forwarded-Proto` y redirige HTTP público a HTTPS. No configure
+   rangos universales ni confíe en valores `X-Forwarded-*` recibidos del cliente.
 4. Sin la cabecera de servicio, `GET /api/Mesas` debe responder `401`.
 5. Con credencial válida, `GET /api/Mesas` debe responder `200`.
 6. Cree una mesa y una reserva futura válida; confirme respuesta `201` y consulta

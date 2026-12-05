@@ -8,6 +8,7 @@ namespace EasyMenu.Reservas.API.DTOs.Reservas
         public DateOnly FechaReserva { get; set; }
         public TimeOnly HoraReserva { get; set; }
         public int CantidadPersonas { get; set; }
+        public int DuracionMinutos { get; set; }
         public int MesaId { get; set; }
         public int? NumeroMesa { get; set; }
         public string Estado { get; set; } = string.Empty;

@@ -3,6 +3,7 @@ using System.Net;
 using System.Text.Encodings.Web;
 using System.Net.Http.Json;
 using EasyMenu.Reservas.API.Data;
+using EasyMenu.Reservas.API.Models;
 using EasyMenu.Reservas.API.Security;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Builder;
@@ -18,6 +19,7 @@ using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Hosting;
 
 namespace EasyMenu.Reservas.Tests;
 
@@ -227,6 +229,68 @@ public class ApiAuthorizationTests
     }
 
     [Fact]
+    public async Task ConfiguracionRestaurante_ExigeCredencialConPermisoEspecifico()
+    {
+        using var factory = new ReservasApiFactory();
+        using var anonymousClient = factory.CreateClient();
+        using var anonymous = await anonymousClient.GetAsync(
+            "/api/configuracion-restaurante");
+
+        using var serviceClient = CrearClienteAutenticado(factory);
+        using var serviceOnly = await serviceClient.GetAsync(
+            "/api/configuracion-restaurante");
+
+        using var configurationClient = factory.CreateClient();
+        configurationClient.DefaultRequestHeaders.Add(
+            ServiceApiKeyAuthenticationHandler.ConfigurationHeaderName,
+            factory.ConfigurationKey);
+        using var authorized = await configurationClient.GetAsync(
+            "/api/configuracion-restaurante");
+        using var configurationCannotManageReservations =
+            await configurationClient.GetAsync("/api/Mesas");
+
+        Assert.Equal(System.Net.HttpStatusCode.Unauthorized, anonymous.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.Forbidden, serviceOnly.StatusCode);
+        Assert.Equal(System.Net.HttpStatusCode.OK, authorized.StatusCode);
+        Assert.Equal(
+            System.Net.HttpStatusCode.Forbidden,
+            configurationCannotManageReservations.StatusCode);
+    }
+
+    [Fact]
+    public async Task SinProxyConfigurado_UnOrigenRemotoNoPuedeFalsificarCabecerasReenviadas()
+    {
+        using var factory = new ReservasApiFactory(configureKnownProxy: false);
+        var options = factory.Services
+            .GetRequiredService<IOptions<ForwardedHeadersOptions>>()
+            .Value;
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        var app = builder.Build();
+        app.Use(async (context, next) =>
+        {
+            context.Connection.RemoteIpAddress = IPAddress.Parse("192.0.2.10");
+            await next();
+        });
+        app.UseForwardedHeaders(options);
+        app.Run(context => context.Response.WriteAsync(
+            $"{context.Request.Scheme}|{context.Connection.RemoteIpAddress}"));
+        await app.StartAsync();
+        using var client = app.GetTestClient();
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-Proto", "https");
+        request.Headers.TryAddWithoutValidation("X-Forwarded-For", "198.51.100.5");
+
+        using var response = await client.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.Equal("http|192.0.2.10", body);
+        Assert.Contains(IPAddress.Loopback, options.KnownProxies);
+        Assert.Contains(IPAddress.IPv6Loopback, options.KnownProxies);
+        await app.StopAsync();
+    }
+
+    [Fact]
     public void EncabezadosReenviados_SoloConfianEnProxiesConfigurados()
     {
         using var factory = new ReservasApiFactory();
@@ -241,6 +305,7 @@ public class ApiAuthorizationTests
             options.ForwardedHeaders);
         Assert.Equal(1, options.ForwardLimit);
         Assert.Contains(IPAddress.Parse("127.0.0.1"), options.KnownProxies);
+        Assert.Contains(IPAddress.IPv6Loopback, options.KnownProxies);
         Assert.Empty(options.KnownIPNetworks);
     }
 
@@ -284,37 +349,46 @@ public class ApiAuthorizationTests
     {
         private readonly bool _authenticatedWithoutAdminScope;
         private readonly bool _serviceKeyConfigured;
+        private readonly bool _configureKnownProxy;
         private readonly string _databaseName = Guid.NewGuid().ToString();
 
         public string ServiceKey { get; } =
             Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        public string ConfigurationKey { get; } =
+            Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
 
         public ReservasApiFactory(
             bool authenticatedWithoutAdminScope = false,
-            bool serviceKeyConfigured = true)
+            bool serviceKeyConfigured = true,
+            bool configureKnownProxy = true)
         {
             _authenticatedWithoutAdminScope = authenticatedWithoutAdminScope;
             _serviceKeyConfigured = serviceKeyConfigured;
+            _configureKnownProxy = configureKnownProxy;
         }
 
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
+            var settings = new Dictionary<string, string?>
+            {
+                ["Authentication:ServiceApiKey"] =
+                    _serviceKeyConfigured ? ServiceKey : null,
+                ["Authentication:ConfigurationApiKey"] = ConfigurationKey,
+                ["ConnectionStrings:DefaultConnection"] =
+                    "Server=reservas-test.invalid;Database=NotConnected;User Id=unused;Password=unused;Encrypt=True;Connect Timeout=1;"
+            };
+            if (_configureKnownProxy)
+                settings["ReverseProxy:KnownProxies:0"] = "127.0.0.1";
             builder.ConfigureAppConfiguration((_, configuration) =>
-                configuration.AddInMemoryCollection(new Dictionary<string, string?>
-                {
-                    ["Authentication:ServiceApiKey"] =
-                        _serviceKeyConfigured ? ServiceKey : null,
-                    ["ConnectionStrings:DefaultConnection"] =
-                        "Server=reservas-test.invalid;Database=NotConnected;User Id=unused;Password=unused;Encrypt=True;Connect Timeout=1;",
-                    ["ReverseProxy:KnownProxies:0"] = "127.0.0.1"
-                }));
+                configuration.AddInMemoryCollection(settings));
 
             builder.ConfigureTestServices(services =>
             {
                 services.RemoveAll<DbContextOptions<EasyMenuReservasDbContext>>();
                 services.RemoveAll<IDbContextOptionsConfiguration<EasyMenuReservasDbContext>>();
                 services.RemoveAll<EasyMenuReservasDbContext>();
-                services.AddDbContext<EasyMenuReservasDbContext>(options =>
+                services.RemoveAll<IDbContextFactory<EasyMenuReservasDbContext>>();
+                services.AddDbContextFactory<EasyMenuReservasDbContext>(options =>
                     options.UseInMemoryDatabase(_databaseName));
 
                 if (_authenticatedWithoutAdminScope)
@@ -331,6 +405,16 @@ public class ApiAuthorizationTests
             });
         }
 
+        protected override IHost CreateHost(IHostBuilder builder)
+        {
+            var host = base.CreateHost(builder);
+            using var scope = host.Services.CreateScope();
+            var context = scope.ServiceProvider
+                .GetRequiredService<EasyMenuReservasDbContext>();
+            context.ConfiguracionRestaurante.Add(ConfiguracionRestaurante.CrearInicial());
+            context.SaveChanges();
+            return host;
+        }
     }
 
     private static HttpClient CrearClienteAutenticado(ReservasApiFactory factory)

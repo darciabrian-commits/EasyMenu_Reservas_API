@@ -16,7 +16,11 @@ namespace EasyMenu.Reservas.API.Models
 
         public int CantidadPersonas { get; set; }
 
+        public int DuracionMinutos { get; set; } = 90;
+
         public int MesaId { get; set; }
+
+        public string? CodigoConsultaHash { get; set; }
 
         public string Estado { get; set; } = "PENDIENTE";
 

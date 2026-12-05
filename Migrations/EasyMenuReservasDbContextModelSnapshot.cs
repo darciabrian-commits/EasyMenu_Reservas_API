@@ -22,6 +22,79 @@ namespace EasyMenu.Reservas.API.Migrations
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
 
+            modelBuilder.Entity("EasyMenu.Reservas.API.Models.ConfiguracionRestaurante", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
+
+                    b.Property<int>("DuracionMaximaSesionConsumoMinutos")
+                        .HasColumnType("int");
+
+                    b.Property<int>("DuracionReservaMinutos")
+                        .HasColumnType("int");
+
+                    b.Property<string>("HorariosEspecialesJson")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("HorariosSemanalesJson")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<bool>("ReservasPublicasHabilitadas")
+                        .HasColumnType("bit");
+
+                    b.Property<int>("ToleranciaLlegadaTardiaMinutos")
+                        .HasColumnType("int");
+
+                    b.Property<byte[]>("Version")
+                        .IsConcurrencyToken()
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasColumnType("rowversion");
+
+                    b.Property<int>("VigenciaCodigoTemporalMinutos")
+                        .HasColumnType("int");
+
+                    b.Property<string>("ZonaHorariaId")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("nvarchar(64)");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("ConfiguracionRestaurante");
+                });
+
+            modelBuilder.Entity("EasyMenu.Reservas.API.Models.IdempotenciaReserva", b =>
+                {
+                    b.Property<string>("ClaveHash")
+                        .HasMaxLength(64)
+                        .IsUnicode(false)
+                        .HasColumnType("varchar(64)");
+
+                    b.Property<DateTime>("FechaCreacion")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("ReservaId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("SolicitudHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .IsUnicode(false)
+                        .HasColumnType("varchar(64)");
+
+                    b.HasKey("ClaveHash");
+
+                    b.HasIndex("ReservaId");
+
+                    b.ToTable("IdempotenciasReserva");
+                });
+
             modelBuilder.Entity("EasyMenu.Reservas.API.Models.Mesa", b =>
                 {
                     b.Property<int>("Id")
@@ -61,6 +134,16 @@ namespace EasyMenu.Reservas.API.Migrations
                     b.Property<int>("CantidadPersonas")
                         .HasColumnType("int");
 
+                    b.Property<string>("CodigoConsultaHash")
+                        .HasMaxLength(64)
+                        .IsUnicode(false)
+                        .HasColumnType("varchar(64)");
+
+                    b.Property<int>("DuracionMinutos")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(90);
+
                     b.Property<string>("Estado")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -90,11 +173,26 @@ namespace EasyMenu.Reservas.API.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CodigoConsultaHash")
+                        .IsUnique()
+                        .HasFilter("[CodigoConsultaHash] IS NOT NULL");
+
                     b.HasIndex("MesaId", "FechaReserva", "HoraReserva")
                         .IsUnique()
                         .HasFilter("[Estado] <> N'CANCELADA'");
 
                     b.ToTable("Reservas");
+                });
+
+            modelBuilder.Entity("EasyMenu.Reservas.API.Models.IdempotenciaReserva", b =>
+                {
+                    b.HasOne("EasyMenu.Reservas.API.Models.Reserva", "Reserva")
+                        .WithMany()
+                        .HasForeignKey("ReservaId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Reserva");
                 });
 
             modelBuilder.Entity("EasyMenu.Reservas.API.Models.Reserva", b =>

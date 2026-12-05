@@ -1,4 +1,5 @@
 using EasyMenu.Reservas.API.Data;
+using EasyMenu.Reservas.API.DTOs.Configuracion;
 using EasyMenu.Reservas.API.Models;
 using EasyMenu.Reservas.API.Services;
 using Microsoft.EntityFrameworkCore;
@@ -7,13 +8,41 @@ namespace EasyMenu.Reservas.Tests
 {
     public class ReservaServiceTests
     {
-        private static EasyMenuReservasDbContext CrearContexto()
+        private static EasyMenuReservasDbContext CrearContexto(
+            bool horarioNocturno = false)
         {
             var options = new DbContextOptionsBuilder<EasyMenuReservasDbContext>()
                 .UseInMemoryDatabase(Guid.NewGuid().ToString())
                 .Options;
 
-            return new EasyMenuReservasDbContext(options);
+            var context = new EasyMenuReservasDbContext(options);
+            var configuration = ConfiguracionRestaurante.CrearInicial();
+            if (horarioNocturno)
+            {
+                configuration.HorariosSemanalesJson =
+                    System.Text.Json.JsonSerializer.Serialize(
+                        Enum.GetNames<DayOfWeek>().ToDictionary(
+                            day => day,
+                            _ => new List<HorarioAtencionDto>
+                            {
+                                new("22:00", "02:00")
+                            }));
+            }
+            else
+            {
+                configuration.HorariosSemanalesJson =
+                    System.Text.Json.JsonSerializer.Serialize(
+                        Enum.GetNames<DayOfWeek>().ToDictionary(
+                            day => day,
+                            _ => new List<HorarioAtencionDto>
+                            {
+                                new("00:00", "23:59")
+                            }));
+            }
+
+            context.ConfiguracionRestaurante.Add(configuration);
+            context.SaveChanges();
+            return context;
         }
 
         private static async Task<Mesa> CrearMesaAsync(
@@ -101,6 +130,96 @@ namespace EasyMenu.Reservas.Tests
             await Assert.ThrowsAsync<InvalidOperationException>(
                 () => service.CrearAsync(
                     CrearReservaValida(mesa.Id)));
+        }
+
+        [Fact]
+        public async Task IntervalosSolapados_DebenRechazarsePeroLosConsecutivosPermitirse()
+        {
+            using var context = CrearContexto();
+            var mesa = await CrearMesaAsync(context);
+            var service = new ReservaService(context);
+            var primera = CrearReservaValida(mesa.Id);
+            primera.HoraReserva = new TimeOnly(18, 0);
+            await service.CrearAsync(primera);
+
+            var parcial = CrearReservaValida(mesa.Id);
+            parcial.HoraReserva = new TimeOnly(19, 0);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.CrearAsync(parcial));
+
+            var consecutiva = CrearReservaValida(mesa.Id);
+            consecutiva.HoraReserva = new TimeOnly(19, 30);
+            var creada = await service.CrearAsync(consecutiva);
+
+            Assert.Equal(90, creada.DuracionMinutos);
+            Assert.Equal(2, await context.Reservas.CountAsync());
+        }
+
+        [Fact]
+        public async Task IntervaloQueCruzaMedianoche_DebeDetectarSolapamientoYPermitirFinExacto()
+        {
+            using var context = CrearContexto(horarioNocturno: true);
+            var mesa = await CrearMesaAsync(context);
+            var service = new ReservaService(context);
+            var fecha = DateOnly.FromDateTime(DateTime.Now.AddDays(3));
+            var primera = CrearReservaValida(mesa.Id);
+            primera.FechaReserva = fecha;
+            primera.HoraReserva = new TimeOnly(23, 0);
+            await service.CrearAsync(primera);
+
+            var solapada = CrearReservaValida(mesa.Id);
+            solapada.FechaReserva = fecha.AddDays(1);
+            solapada.HoraReserva = new TimeOnly(0, 15);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.CrearAsync(solapada));
+
+            var consecutiva = CrearReservaValida(mesa.Id);
+            consecutiva.FechaReserva = fecha.AddDays(1);
+            consecutiva.HoraReserva = new TimeOnly(0, 30);
+            await service.CrearAsync(consecutiva);
+        }
+
+        [Fact]
+        public async Task ReservaCancelada_LiberaElIntervaloCompleto()
+        {
+            using var context = CrearContexto();
+            var mesa = await CrearMesaAsync(context);
+            var service = new ReservaService(context);
+            var primera = CrearReservaValida(mesa.Id);
+            primera.HoraReserva = new TimeOnly(18, 0);
+            var creada = await service.CrearAsync(primera);
+            await service.CambiarEstadoAsync(creada.Id, "CANCELADA");
+
+            var nueva = CrearReservaValida(mesa.Id);
+            nueva.HoraReserva = new TimeOnly(19, 0);
+
+            var reutilizada = await service.CrearAsync(nueva);
+
+            Assert.Equal("PENDIENTE", reutilizada.Estado);
+        }
+
+        [Fact]
+        public async Task EditarReserva_DebeExcluirseYRechazarConflictoConOtraReserva()
+        {
+            using var context = CrearContexto();
+            var mesa = await CrearMesaAsync(context);
+            var service = new ReservaService(context);
+            var primera = CrearReservaValida(mesa.Id);
+            primera.HoraReserva = new TimeOnly(18, 0);
+            var creada = await service.CrearAsync(primera);
+            var otra = CrearReservaValida(mesa.Id);
+            otra.HoraReserva = new TimeOnly(20, 0);
+            await service.CrearAsync(otra);
+
+            var mismaHora = CrearReservaValida(mesa.Id);
+            mismaHora.HoraReserva = new TimeOnly(18, 0);
+            var sinCambios = await service.ActualizarAsync(creada.Id, mismaHora);
+            Assert.NotNull(sinCambios);
+
+            var conflicto = CrearReservaValida(mesa.Id);
+            conflicto.HoraReserva = new TimeOnly(19, 0);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.ActualizarAsync(creada.Id, conflicto));
         }
 
         [Fact]
@@ -312,7 +431,9 @@ public async Task ReservaCancelada_NoBloqueaElHorarioPeroNoPuedeReactivarseConCo
 
     var cancelada = await service.CrearAsync(CrearReservaValida(mesa.Id));
     await service.CambiarEstadoAsync(cancelada.Id, "CANCELADA");
-    var activa = await service.CrearAsync(CrearReservaValida(mesa.Id));
+    var activa = CrearReservaValida(mesa.Id);
+    activa.HoraReserva = new TimeOnly(19, 0);
+    await service.CrearAsync(activa);
 
     await Assert.ThrowsAsync<InvalidOperationException>(
         () => service.CambiarEstadoAsync(cancelada.Id, "PENDIENTE"));

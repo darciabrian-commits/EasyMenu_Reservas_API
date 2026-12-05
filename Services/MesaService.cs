@@ -40,25 +40,36 @@ namespace EasyMenu.Reservas.API.Services
             if (capacidad <= 0)
                 throw new ArgumentException("La capacidad debe ser mayor que 0.");
 
-            bool existeNumero = await _context.Mesas
-                .AnyAsync(m => m.Numero == numero);
+            await using var transaction = await IniciarTransaccionSerializableAsync();
 
-            if (existeNumero)
-                throw new InvalidOperationException(
-                    $"Ya existe una mesa con el número {numero}.");
-
-            var mesa = new Mesa
+            try
             {
-                Numero = numero,
-                Capacidad = capacidad,
-                Activa = true,
-                FechaCreacion = RelojElSalvador.Ahora
-            };
+                bool existeNumero = await _context.Mesas
+                    .AnyAsync(m => m.Numero == numero);
 
-            _context.Mesas.Add(mesa);
-            await _context.SaveChangesAsync();
+                if (existeNumero)
+                    throw new InvalidOperationException(
+                        $"Ya existe una mesa con el número {numero}.");
 
-            return mesa;
+                var mesa = new Mesa
+                {
+                    Numero = numero,
+                    Capacidad = capacidad,
+                    Activa = true,
+                    FechaCreacion = RelojElSalvador.Ahora
+                };
+
+                _context.Mesas.Add(mesa);
+                await _context.SaveChangesAsync();
+                if (transaction is not null)
+                    await transaction.CommitAsync();
+
+                return mesa;
+            }
+            catch (Exception ex) when (EsConflictoConcurrente(ex))
+            {
+                throw CrearErrorConflicto(ex);
+            }
         }
 
         public async Task<Mesa?> ActualizarAsync(
@@ -90,26 +101,32 @@ namespace EasyMenu.Reservas.API.Services
                         $"Ya existe otra mesa con el número {numero}.");
 
                 var ahora = RelojElSalvador.Ahora;
-                var fechaHoy = DateOnly.FromDateTime(ahora);
-                var horaActual = TimeOnly.FromDateTime(ahora);
-                var reservasFuturasActivas = _context.Reservas.Where(r =>
-                    r.MesaId == id &&
-                    r.Estado != "CANCELADA" &&
-                    (r.FechaReserva > fechaHoy ||
-                     (r.FechaReserva == fechaHoy && r.HoraReserva > horaActual)));
+                var reservasActivas = await _context.Reservas
+                    .Where(r => r.MesaId == id && r.Estado != "CANCELADA")
+                    .Select(r => new
+                    {
+                        r.FechaReserva,
+                        r.HoraReserva,
+                        r.DuracionMinutos,
+                        r.CantidadPersonas
+                    })
+                    .ToListAsync();
+                var reservasEnCursoOFuturas = reservasActivas
+                    .Where(r => r.FechaReserva
+                        .ToDateTime(r.HoraReserva)
+                        .AddMinutes(r.DuracionMinutos) > ahora)
+                    .ToList();
 
-                if (!activa &&
-                    await reservasFuturasActivas.AnyAsync())
+                if (!activa && reservasEnCursoOFuturas.Count > 0)
                 {
                     throw new InvalidOperationException(
-                        "No se puede desactivar una mesa con reservas activas futuras.");
+                        "No se puede desactivar una mesa con reservas futuras o en curso.");
                 }
 
-                if (await reservasFuturasActivas.AnyAsync(
-                        r => r.CantidadPersonas > capacidad))
+                if (reservasEnCursoOFuturas.Any(r => r.CantidadPersonas > capacidad))
                 {
                     throw new InvalidOperationException(
-                        "La capacidad no puede ser menor que la cantidad de personas de una reserva activa futura.");
+                        "La capacidad no puede ser menor que la cantidad de personas de una reserva futura o en curso.");
                 }
 
                 mesa.Numero = numero;
@@ -143,9 +160,12 @@ namespace EasyMenu.Reservas.API.Services
 
         private static InvalidOperationException CrearErrorConflicto(Exception exception)
         {
-            var mensaje = ObtenerSqlException(exception)?.Number == 1205
-                ? "La mesa entró en conflicto con otra operación concurrente. Intente nuevamente."
-                : "El número de mesa ya está ocupado.";
+            var mensaje = ObtenerSqlException(exception)?.Number switch
+            {
+                1205 => "La mesa entró en conflicto con otra operación concurrente. Intente nuevamente.",
+                2601 or 2627 => "El número de mesa ya está ocupado.",
+                _ => "La mesa ya está ocupada."
+            };
 
             return new InvalidOperationException(mensaje);
         }
@@ -160,6 +180,7 @@ namespace EasyMenu.Reservas.API.Services
 
             return null;
         }
+
     }
 }
 

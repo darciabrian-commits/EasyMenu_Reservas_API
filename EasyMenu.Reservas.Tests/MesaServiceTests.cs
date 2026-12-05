@@ -233,6 +233,36 @@ namespace EasyMenu.Reservas.Tests
             Assert.Equal(2, await context.Reservas.CountAsync());
         }
 
+        [Fact]
+        public async Task MesaConReservaEnCurso_NoPuedeDesactivarseNiReducirCapacidad()
+        {
+            using var context = CrearContexto();
+            var mesa = await CrearMesaAsync(context, 4);
+            var zonaHoraria = TimeZoneInfo.FindSystemTimeZoneById("America/El_Salvador");
+            var ahora = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, zonaHoraria);
+            context.Reservas.Add(new Reserva
+            {
+                NombreCliente = "Cliente en curso",
+                MesaId = mesa.Id,
+                FechaReserva = DateOnly.FromDateTime(ahora),
+                HoraReserva = TimeOnly.FromDateTime(ahora.AddMinutes(-30)),
+                DuracionMinutos = 90,
+                CantidadPersonas = 3,
+                Estado = "CONFIRMADA"
+            });
+            await context.SaveChangesAsync();
+            var service = new MesaService(context);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.ActualizarAsync(mesa.Id, mesa.Numero, 4, false));
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.ActualizarAsync(mesa.Id, mesa.Numero, 2, true));
+
+            var unchanged = await context.Mesas.FindAsync(mesa.Id);
+            Assert.True(unchanged!.Activa);
+            Assert.Equal(4, unchanged.Capacidad);
+        }
+
         private static async Task<Mesa> CrearMesaAsync(
             EasyMenuReservasDbContext context,
             int capacidad)

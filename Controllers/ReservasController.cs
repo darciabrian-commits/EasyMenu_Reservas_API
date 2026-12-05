@@ -149,6 +149,7 @@ namespace EasyMenu.Reservas.API.Controllers
                 FechaReserva = reserva.FechaReserva,
                 HoraReserva = reserva.HoraReserva,
                 CantidadPersonas = reserva.CantidadPersonas,
+                DuracionMinutos = reserva.DuracionMinutos,
                 MesaId = reserva.MesaId,
                 NumeroMesa = reserva.Mesa?.Numero,
                 Estado = reserva.Estado,
